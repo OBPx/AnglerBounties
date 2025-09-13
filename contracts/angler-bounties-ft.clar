@@ -185,7 +185,7 @@
 )
 
 (define-read-only (get-conserve-total-supply)
-  (ft-get-total-supply CONSERVE)
+  (var-get total-supply)
 )
 
 (define-read-only (is-org-registered (who principal))
