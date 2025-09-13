@@ -45,8 +45,8 @@
 })
 
 ;; Map to track claims to prevent double-spending.
-;; The key is the bounty ID, and the value maps a proof URI to the claimant's principal.
-(define-map bounty-claims uint (map (string-ascii 128) principal))
+;; The key combines bounty ID and proof URI, value is the claimant's principal.
+(define-map bounty-claims { bounty-id: uint, proof-uri: (string-ascii 128) } principal)
 
 (define-data-var last-bounty-id uint u0)
 
@@ -122,7 +122,8 @@
 ;; An angler/hunter submits a proof-of-catch URI to claim a single instance of a bounty.
 (define-public (claim-bounty (bounty-id uint) (proof-uri (string-ascii 128)))
   (let ((bounty (unwrap! (map-get? bounties bounty-id) ERR_BOUNTY_NOT_FOUND))
-        (claimant tx-sender))
+        (claimant tx-sender)
+        (claim-key { bounty-id: bounty-id, proof-uri: proof-uri }))
 
     ;; Input validation
     (asserts! (> bounty-id u0) ERR_INVALID_BOUNTY_ID)
@@ -130,19 +131,16 @@
     (asserts! (get is-active bounty) ERR_BOUNTY_NOT_ACTIVE)
 
     ;; Check if this specific proof URI has already been claimed for this bounty
-    (let ((existing-claims (default-to {} (map-get? bounty-claims bounty-id))))
-      (asserts! (is-none (map-get? existing-claims proof-uri)) ERR_ALREADY_CLAIMED)
+    (asserts! (is-none (map-get? bounty-claims claim-key)) ERR_ALREADY_CLAIMED)
 
-      ;; Record the claim
-      (map-set bounty-claims bounty-id
-        (map-insert existing-claims proof-uri claimant))
+    ;; Record the claim
+    (map-set bounty-claims claim-key claimant)
 
-      ;; Payout the reward
-      (as-contract (try! (ft-transfer? CONSERVE (get reward-amount bounty) tx-sender claimant)))
+    ;; Payout the reward
+    (as-contract (try! (ft-transfer? CONSERVE (get reward-amount bounty) tx-sender claimant)))
 
-      (print { message: "bounty claimed", id: bounty-id, claimant: claimant, proof: proof-uri })
-      (ok true)
-    )
+    (print { message: "bounty claimed", id: bounty-id, claimant: claimant, proof: proof-uri })
+    (ok true)
   )
 )
 
