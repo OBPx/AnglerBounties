@@ -174,10 +174,7 @@
 )
 
 (define-read-only (get-claim (bounty-id uint) (proof-uri (string-ascii 128)))
-  (match (map-get? bounty-claims bounty-id)
-    claims-map (map-get? claims-map proof-uri)
-    none
-  )
+  (map-get? bounty-claims { bounty-id: bounty-id, proof-uri: proof-uri })
 )
 
 (define-read-only (get-conserve-balance (who principal))
