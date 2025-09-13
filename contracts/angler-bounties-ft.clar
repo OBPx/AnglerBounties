@@ -8,13 +8,15 @@
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (define-constant CONTRACT_OWNER tx-sender)
-(define-constant ERR_NOT_AUTHORIZED u101)
-(define-constant ERR_BOUNTY_NOT_FOUND u102)
-(define-constant ERR_BOUNTY_NOT_ACTIVE u103)
-(define-constant ERR_INSUFFICIENT_FUNDS u104)
-(define-constant ERR_ALREADY_CLAIMED u105)
-(define-constant ERR_INVALID_URI u106)
-(define-constant ERR_ORG_NOT_REGISTERED u107)
+(define-constant ERR_NOT_AUTHORIZED (err u101))
+(define-constant ERR_BOUNTY_NOT_FOUND (err u102))
+(define-constant ERR_BOUNTY_NOT_ACTIVE (err u103))
+(define-constant ERR_INSUFFICIENT_FUNDS (err u104))
+(define-constant ERR_ALREADY_CLAIMED (err u105))
+(define-constant ERR_INVALID_URI (err u106))
+(define-constant ERR_ORG_NOT_REGISTERED (err u107))
+(define-constant ERR_ZERO_AMOUNT (err u108))
+(define-constant ERR_INVALID_BOUNTY_ID (err u109))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Fungible Token Definition
@@ -24,6 +26,7 @@
 
 ;; Total supply can be minted by the contract owner for distribution to orgs.
 (define-data-var total-supply uint u100000000000000) ;; 1M tokens with 6 decimals
+(define-data-var supply-minted bool false)
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Data Storage
@@ -53,9 +56,12 @@
 
 ;; --- Initial Token Mint ---
 ;; Contract owner can mint the initial supply to their wallet for distribution.
+;; Can only be called once to prevent double minting.
 (define-public (mint-initial-supply)
   (begin
-    (asserts! (is-eq tx-sender CONTRACT_OWNER) (err ERR_NOT_AUTHORIZED))
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (not (var-get supply-minted)) ERR_ALREADY_CLAIMED)
+    (var-set supply-minted true)
     (ft-mint? CONSERVE (var-get total-supply) CONTRACT_OWNER)
   )
 )
@@ -64,7 +70,7 @@
 ;; Contract owner can authorize an organization to post bounties.
 (define-public (register-org (org principal))
   (begin
-    (asserts! (is-eq tx-sender CONTRACT_OWNER) (err ERR_NOT_AUTHORIZED))
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
     (ok (map-set registered-orgs org true))
   )
 )
@@ -72,7 +78,7 @@
 ;; --- Unregister an Organization ---
 (define-public (unregister-org (org principal))
   (begin
-    (asserts! (is-eq tx-sender CONTRACT_OWNER) (err ERR_NOT_AUTHORIZED))
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
     (ok (map-delete registered-orgs org))
   )
 )
@@ -85,72 +91,79 @@
 ;; A registered organization can post a new bounty.
 ;; The organization must have enough $CONSERVE tokens to fund it.
 (define-public (post-bounty (reward-amount uint) (target-species (string-ascii 40)) (details-uri (string-ascii 128)))
-  (let ((org tx-sender))
-    (asserts! (is-some (map-get? registered-orgs org)) (err ERR_ORG_NOT_REGISTERED))
-    (asserts! (>= (ft-get-balance CONSERVE org) reward-amount) (err ERR_INSUFFICIENT_FUNDS))
-    (asserts! (> (len details-uri) u0) (err ERR_INVALID_URI))
+  (let ((org tx-sender)
+        (bounty-id (+ u1 (var-get last-bounty-id))))
+    ;; Input validation
+    (asserts! (> reward-amount u0) ERR_ZERO_AMOUNT)
+    (asserts! (> (len target-species) u0) ERR_INVALID_URI)
+    (asserts! (> (len details-uri) u0) ERR_INVALID_URI)
+    ;; Authorization checks
+    (asserts! (default-to false (map-get? registered-orgs org)) ERR_ORG_NOT_REGISTERED)
+    (asserts! (>= (ft-get-balance CONSERVE org) reward-amount) ERR_INSUFFICIENT_FUNDS)
 
     ;; Lock the funds in the contract
     (try! (ft-transfer? CONSERVE reward-amount org (as-contract tx-sender)))
 
-    (let ((bounty-id (+ u1 (var-get last-bounty-id))))
-      (map-set bounties bounty-id {
-        creator-org: org,
-        reward-amount: reward-amount,
-        target-species: target-species,
-        is-active: true,
-        details-uri: details-uri
-      })
-      (var-set last-bounty-id bounty-id)
-      (print { message: "bounty posted", id: bounty-id })
-      (ok bounty-id)
-    )
+    ;; Create the bounty
+    (map-set bounties bounty-id {
+      creator-org: org,
+      reward-amount: reward-amount,
+      target-species: target-species,
+      is-active: true,
+      details-uri: details-uri
+    })
+    (var-set last-bounty-id bounty-id)
+    (print { message: "bounty posted", id: bounty-id, org: org, amount: reward-amount })
+    (ok bounty-id)
   )
 )
 
 ;; --- Claim a Bounty ---
 ;; An angler/hunter submits a proof-of-catch URI to claim a single instance of a bounty.
 (define-public (claim-bounty (bounty-id uint) (proof-uri (string-ascii 128)))
-  (let ((bounty (unwrap! (map-get? bounties bounty-id) (err ERR_BOUNTY_NOT_FOUND)))
+  (let ((bounty (unwrap! (map-get? bounties bounty-id) ERR_BOUNTY_NOT_FOUND))
         (claimant tx-sender))
 
-    (asserts! (get is-active bounty) (err ERR_BOUNTY_NOT_ACTIVE))
-    (asserts! (> (len proof-uri) u0) (err ERR_INVALID_URI))
+    ;; Input validation
+    (asserts! (> bounty-id u0) ERR_INVALID_BOUNTY_ID)
+    (asserts! (> (len proof-uri) u0) ERR_INVALID_URI)
+    (asserts! (get is-active bounty) ERR_BOUNTY_NOT_ACTIVE)
 
-    (let ((claims (map-get? bounty-claims bounty-id)))
-      ;; Check if this specific proof URI has already been claimed for this bounty
-      (asserts! (is-none (and (is-some claims) (map-get? (unwrap-panic claims) proof-uri))) (err ERR_ALREADY_CLAIMED))
+    ;; Check if this specific proof URI has already been claimed for this bounty
+    (let ((existing-claims (default-to {} (map-get? bounty-claims bounty-id))))
+      (asserts! (is-none (map-get? existing-claims proof-uri)) ERR_ALREADY_CLAIMED)
 
       ;; Record the claim
       (map-set bounty-claims bounty-id
-        (merge (default-to {} claims) { proof-uri: claimant }))
+        (map-insert existing-claims proof-uri claimant))
 
       ;; Payout the reward
       (as-contract (try! (ft-transfer? CONSERVE (get reward-amount bounty) tx-sender claimant)))
 
-      (print { message: "bounty claimed", id: bounty-id, claimant: claimant })
+      (print { message: "bounty claimed", id: bounty-id, claimant: claimant, proof: proof-uri })
       (ok true)
     )
   )
 )
 
 ;; --- Deactivate a Bounty ---
-;; The creating organization can deactivate a bounty and reclaim the funds.
+;; The creating organization can deactivate a bounty and reclaim the remaining funds.
 ;; This can be used if a bounty is no longer needed.
 (define-public (deactivate-bounty (bounty-id uint))
-  (let ((bounty (unwrap! (map-get? bounties bounty-id) (err ERR_BOUNTY_NOT_FOUND))))
-    (asserts! (is-eq tx-sender (get creator-org bounty)) (err ERR_NOT_AUTHORIZED))
-    (asserts! (get is-active bounty) (err ERR_BOUNTY_NOT_ACTIVE))
+  (let ((bounty (unwrap! (map-get? bounties bounty-id) ERR_BOUNTY_NOT_FOUND)))
+    (asserts! (> bounty-id u0) ERR_INVALID_BOUNTY_ID)
+    (asserts! (is-eq tx-sender (get creator-org bounty)) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-active bounty) ERR_BOUNTY_NOT_ACTIVE)
 
     ;; Reclaim the funds
     (as-contract (try! (ft-transfer? CONSERVE (get reward-amount bounty) tx-sender (get creator-org bounty))))
 
+    ;; Deactivate the bounty
     (map-set bounties bounty-id (merge bounty { is-active: false }))
-    (print { message: "bounty deactivated", id: bounty-id })
+    (print { message: "bounty deactivated", id: bounty-id, org: (get creator-org bounty) })
     (ok true)
   )
 )
-
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Read-Only Functions
@@ -163,7 +176,7 @@
 (define-read-only (get-claim (bounty-id uint) (proof-uri (string-ascii 128)))
   (match (map-get? bounty-claims bounty-id)
     claims-map (map-get? claims-map proof-uri)
-    (none)
+    none
   )
 )
 
@@ -176,5 +189,17 @@
 )
 
 (define-read-only (is-org-registered (who principal))
-  (is-some (map-get? registered-orgs who))
+  (default-to false (map-get? registered-orgs who))
+)
+
+(define-read-only (get-last-bounty-id)
+  (var-get last-bounty-id)
+)
+
+(define-read-only (get-contract-balance)
+  (ft-get-balance CONSERVE (as-contract tx-sender))
+)
+
+(define-read-only (has-supply-been-minted)
+  (var-get supply-minted)
 )
